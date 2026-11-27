@@ -1,0 +1,13 @@
+{
+  "apps": [
+    {
+      "port": 7863,
+      "run": "bash scripts/cloudstudio_start.sh",
+      "root": "./",
+      "name": "Irodori TTS cloud backend",
+      "autoOpen": true,
+      "autoPreview": false,
+      "mainPort": true
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+# Line endings: checkout platform-native text, but keep shell scripts LF whatever the
+# platform. Git on Windows with core.autocrlf=true would otherwise store CRLF in the blobs,
+# and CloudStudio's Linux shell then fails on the shebang ("bad interpreter: /bin/bash^M").
+* text=auto
+
+*.sh           text eol=lf
+*.bash         text eol=lf
+preview.yml    text eol=lf
+
+# Byte-exact files: a converted newline or a normalised encoding would change the bytes a
+# checksum or an audio decoder sees.
+*.wav          binary
+*.mp3          binary
+*.ogg          binary
+*.flac         binary
+*.qm           binary
+*.ico          binary
+*.png          binary
+*.safetensors  binary
+*.pt           binary
+*.pth          binary
+*.ckpt         binary
