@@ -80,6 +80,7 @@ CloudStudio 创建应用时选 **「从 Git 仓库导入」**，粘贴上址即�
 | `pyproject.toml` | 必须 | 声明依赖与 `cloud` extra |
 | `scripts/cloudstudio_start.sh` | **必须** | 启动脚本 |
 | `scripts/cloudstudio_check.sh` | 建议 | 环境体检 |
+| `scripts/fetch_models.py` | 建议 | 断点续传下载模型（见 §4.1，国内网络几乎必需） |
 | `.vscode/preview.yml` | **必须** | CloudStudio 靠它启动服务、暴露端口 |
 | `requirements.txt` | 建议 | 依赖清单备查 |
 | `docs/` | 可选 | 文档 |
@@ -131,25 +132,95 @@ irodori_tts/
 
 ## 4. 解决基座模型（三条路，按环境选）
 
-服务端启动时按以下顺序找 `v4.1-small` 的检查点（`runners.BaseResolver`）：
+先把一件事说清楚：**后端只需要一个基座和一个编解码器**，不是桌面端列表里的六项。
+
+| 桌面端列表里的项 | 后端需要？ |
+| --- | --- |
+| **Irodori-TTS v4.1 Small**（3.51 GB） | ✅ **必须**（训练与生成都用它） |
+| v4.1 Small: 低显存（921 MB） | ❌ 给 4 GB 显卡的生成变体 |
+| v4.1 Small: 快速（3.10 GB） | ❌ 生成加速变体 |
+| v4 Large / v4 Large 低显存 | ❌ 除非要训 Large |
+| whisper-large-v3 等 ASR 模型 | ❌ 转写是桌面端的事 |
+
+真正需要的是：
+
+```
+Aratako/Irodori-TTS-v4.1-Small            3.06 GB
+  model.safetensors
+  tokenizer/tokenizer.json
+  tokenizer/tokenizer_config.json
+
+Aratako/Semantic-DACVAE-Japanese-32dim     430 MB
+  weights.pth        （仅生成需要；训练不需要）
+```
+
+服务端启动时按以下顺序找基座（`runners.BaseResolver`）：
 
 | 顺序 | 方式 | 说明 |
 | --- | --- | --- |
-| 1 | `--base-map "v4.1-small=/path/to/model"` | 本地目录或 `.safetensors` 文件，**最快最省**，离线可用 |
-| 2 | `--resources /path/to/data/resources` | 复用某个桌面数据目录里已安装的基座 |
+| 1 | `--base-map "v4.1-small=/path/to/model"` | 目录或 `.safetensors` 文件，**最快最省**，离线可用 |
+| 2 | `--resources /path/to/data/resources` | 复用桌面数据目录已安装的基座 |
 | 3 | Hugging Face | 首次使用时下载到 `~/.cache/irodori-cloud`（约 3 GB） |
 
-**推荐**：把模型放到工作空间里（这样重置不丢），然后启动时指向它：
+### 4.1 国内网络必看：`peer closed connection` 断流
 
-```bash
-# 模型放在工作空间下，例如
-mkdir -p ~/models && cd ~/models
-# 用 huggingface-cli 或 python 下载后，启动时：
-#   --base-map "v4.1-small=$HOME/models/Irodori-TTS-v4.1-Small"
+直连 Hugging Face 下载 3 GB 的 `model.safetensors` 时，常见这个报错：
+
+```
+peer closed connection without sending complete message body
+(received 130729955 bytes, expected 349928289)
 ```
 
-> 提示：`scripts/cloudstudio_start.sh` 支持透传参数，`bash scripts/cloudstudio_start.sh --base-map "..."` 即可。
-> 不加 `--base-map` 时走 Hugging Face 自动下载，首次会慢（3 GB）。
+这是**连接中途被对方关闭**，不是磁盘或权限问题。`huggingface_hub` 自己的下载器遇到它会
+整体失败，所以大文件永远下不完。服务端**支持 Range 续传**（返回 `206` + `Content-Range`），
+但需要客户端主动分段。
+
+本仓库带了一个续传脚本，专治这个：
+
+```bash
+# 只下后端需要的基座（默认写到 ./models）
+python scripts/fetch_models.py --what base
+
+# 连编解码器一起（生成用）
+python scripts/fetch_models.py --what all
+
+# 指定目录
+python scripts/fetch_models.py --what base --dest ~/models
+```
+
+它的行为：
+
+* 每次请求 4 MiB，**断一次只损失这一块**，下次从 `.part` 的末尾接着下（`Range: bytes=N-`）；
+* 连续失败会退避重试，最多 40 次；**中途 Ctrl-C 也没关系，重跑同一条命令就是续传**；
+* 实时显示百分比与速度；
+* 文件下完后 `.part` 改名为正式文件，并报告总大小。
+
+**镜像**：脚本读 `HF_ENDPOINT` 环境变量。若直连不稳，可换镜像：
+
+```bash
+HF_ENDPOINT=https://hf-mirror.com python scripts/fetch_models.py --what all
+```
+
+**代理**：脚本走标准 `HTTPS_PROXY` / `HTTP_PROXY`。
+
+> 实测参考：本机直连约 0.5–1 MB/s 且频繁断流；用脚本续传后，一次 410 MB 的下载中途断了
+> 一次、自动接上，最终 sha256 与仓库固定值完全一致。
+
+### 4.2 下好之后怎么给服务端
+
+```bash
+bash scripts/cloudstudio_start.sh \
+  --base-map "v4.1-small=$HOME/models/Irodori-TTS-v4.1-Small"
+```
+
+`--base-map` 给**目录**（里面有 `model.safetensors`）或直接给 `.safetensors` 文件都行。
+`scripts/cloudstudio_start.sh` 会原样透传后面的参数。
+
+**把模型放在工作空间里**（如 `~/models`），不要放在临时目录——工作空间重置会清掉。
+
+> 编解码器不走 `--base-map`：它在生成时由 `RuntimeKey.codec_repo` 交给
+> `DACVAECodec.load()`，会自己去 HuggingFace 缓存里找。所以**只训练不需要 codec**；
+> 要生成的话，把 `weights.pth` 也下到缓存，或确保那台机器能连 HuggingFace。
 
 ---
 
@@ -373,6 +444,7 @@ python -m irodori_tts.cloud.server --host 0.0.0.0 --port 7863 --token <secret>
 
 ```bash
 bash scripts/cloudstudio_check.sh          # 依赖、GPU、显存、bf16
+python scripts/fetch_models.py --what all  # 续传下载模型（国内网络适用）
 python -c "import torch;print(torch.__version__, torch.cuda.is_available())"
 python -m irodori_tts.cloud.selftest       # 协议自检（不需要 GPU/模型）
 python -m irodori_tts.cloud.e2e_check      # 桌面侧端到端自检
@@ -387,6 +459,7 @@ python -m irodori_tts.cloud.check_messages # 界面文案完整性
 | --- | --- |
 | 启动后端 | `scripts/cloudstudio_start.sh` |
 | 环境体检 | `scripts/cloudstudio_check.sh` |
+| 模型续传下载 | `scripts/fetch_models.py` |
 | CloudStudio 启动配置 | `.vscode/preview.yml` |
 | 服务端 | `irodori_tts/cloud/server.py` |
 | 任务执行（训练/推理） | `irodori_tts/cloud/runners.py` |
