@@ -36,8 +36,25 @@
 | `v4.1-small` | 4.0 GiB + 1.0 GiB | 3.3 GB | **T4**，可开 batch 4~8 |
 | `v4-large` | 13.5 GiB + 3.0 GiB | 13.1 GB | **A10** 起步，L40 更稳 |
 
-**T4 不支持 bf16**（计算能力 7.5）。训练器会自动回退 fp32（`train.py` 有该判断，会打印
-warning），代价是更慢、显存约两倍。**T4 上用 `batch_size=1`**。
+### 关于 T4 的 bf16（容易误判，务必看）
+
+T4 是 Turing 架构（计算能力 **7.5**），**没有原生 bf16**。但 `torch.cuda.is_bf16_supported()`
+从 torch 2.x 起默认带 `including_emulation=True`：只要能在该设备上创建一个 bf16 张量就返回
+`True`。所以 **T4 上这行会显示 `True`，但它只代表"能模拟"，不代表快**。
+
+更关键的是：`train.py` 用的正是这个默认调用，因此 **T4 上不会回退 fp32**，训练会真的走
+bf16 autocast 的模拟路径。后果是慢，不会报错。
+
+| 卡 | 计算能力 | 原生 bf16 | 训练实际走向 |
+| --- | --- | --- | --- |
+| T4 | 7.5 | 否 | bf16 模拟（慢，不报错） |
+| V100 | 7.0 | 否 | bf16 模拟（慢，不报错） |
+| A10 | 8.6 | 是 | bf16 原生 |
+| L40 | 8.9 | 是 | bf16 原生 |
+| A800 | 8.0 | 是 | bf16 原生 |
+
+**T4 上把 `batch_size` 设为 1**。要真正的 bf16 速度，选 A10 及以上。
+`scripts/cloudstudio_check.sh` 会区分"原生"与"模拟"，并在模拟时给出提示。
 
 ---
 
@@ -150,7 +167,28 @@ mkdir -p ~/models && cd ~/models
 bash scripts/cloudstudio_check.sh
 ```
 
-如果只是缺 web 层（fastapi / python-multipart / uvicorn）：
+### 缺 `peft`（训练必需，最常见）
+
+`peft` 是 LoRA 训练的唯一硬依赖，但**只在真正训练时才 import**（`irodori_tts/lora.py` 里的
+`_require_peft()`），所以缺了它**服务端仍能正常启动、能生成、能接任务**，只有训练会在启动
+`train.py` 时失败。
+
+```bash
+python -m pip install "peft>=0.18.0"
+```
+
+顺带把训练链其余可能缺的也装上：
+
+```bash
+python -m pip install peft dacvae datasets pyyaml torchdata wandb
+```
+
+> 不会碰 torch。若 pip 提示要升级 transformers 等，**先不要升**——transformers 被项目约束在
+> `<6`，升级可能破坏兼容。
+
+### 只缺 web 层时
+
+如果只有 fastapi / python-multipart / uvicorn 缺：
 
 ```bash
 python -m pip install "fastapi>=0.110" "python-multipart>=0.0.9" "uvicorn>=0.29"
@@ -158,7 +196,9 @@ python -m pip install "fastapi>=0.110" "python-multipart>=0.0.9" "uvicorn>=0.29"
 
 > 这一步其实**不用手动做**——`scripts/cloudstudio_start.sh` 启动时会自动检测并补装这三个包。
 
-如果连 `torch` 都没有（极少见，GPU 镜像通常自带）：
+### 连 torch 都没有时（极少见）
+
+GPU 镜像通常自带。若确实没有：
 
 ```bash
 # 装与驱动匹配的 CUDA 版：https://pytorch.org/get-started/locally/
@@ -175,13 +215,14 @@ python -m pip install dacvae datasets huggingface-hub peft pyyaml safetensors \
 ```bash
 python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 # 期望类似：2.10.0+cu128 True
+# 若显示 2.10.0+cpu，说明被覆盖了，按上面的 cu128 命令重装
 ```
 
 ### 补充：其实可以完全不装
 
 已实测：**干净克隆 + `cd` 进仓库 + 直接 `bash scripts/cloudstudio_start.sh` 就能启动**，
 因为 Python 会把当前目录加入 `sys.path`，`import irodori_tts` 直接生效。前提是镜像里已有
-torch / transformers / peft / safetensors / soundfile / huggingface-hub。
+torch / transformers / safetensors / soundfile / huggingface-hub。但**训练仍需 `peft`**。
 
 ---
 
