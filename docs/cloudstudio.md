@@ -1,189 +1,355 @@
-# 部署到腾讯云 CloudStudio
+# 部署到腾讯云 CloudStudio —— 分步操作手册
 
-本文说明如何把云端后端跑在腾讯云 **Cloud Studio** 上，让桌面端把训练与生成交给它。
+本文是把云端后端跑在腾讯云 **Cloud Studio** 上的完整步骤，包含**要放入哪些文件**、每步的
+验证方式，以及已知的坑。
 
-先说一个决定性前提，它决定了下面的方案形态：
+---
+
+## 0. 先理解这台机器的性质
 
 > **CloudStudio 是「带 GPU 的远程开发机」，不是常驻服务器。**
-> 算力按「机时」计费，只要你还开着应用的 IDE 标签页就在消耗；**关掉全部 IDE 标签页约
-> 10 分钟后，系统释放算力，服务随之停止。** 资源包用尽后不会自动停，而是转按量付费继续扣
-> 绑定账号的余额。
+> 算力按「机时」计费，只要开着应用的 IDE 标签页就在消耗；**关掉全部 IDE 标签页约 10 分钟
+> 后系统释放算力，服务随之停止。** 资源包用尽后不自动停，转按量付费继续扣绑定账号余额。
 
-因此本方案的设计是：**训练/生成期间保持工作空间开着，跑完就停**。这正好匹配
-`irodori-cloud` 的用法——它不是 7×24 在线推理服务，而是一次训练或一次合成。
+所以本方案的定位是：**训练/生成期间保持工作空间开着，跑完点「停止使用」**。
 
-如果你的目标是一台长期在线、随时可调的推理服务，CloudStudio 不是合适的载体，
-见文末「替代方案」。
+如果你要的是 7×24 在线的推理 API，见文末 §10。
 
-## 一、选规格
+---
 
-CloudStudio 的 GPU 规格（2026-08 官方计费页）：
+## 1. 选规格
 
-| 规格 | 配置 | 显存 | 抵扣因子（机时/小时） | 单价（元/小时） |
+官方计费规格（2026-08 文档，购买前以[购买页](https://cloud.tencent.com/document/product/1039/131894)为准）：
+
+| 规格 | 配置 | 显存 | 抵扣因子 | 单价 |
 | --- | --- | --- | --- | --- |
-| GPU T4 | 8 核 / 32G | 16 G | 1.2 | 1.2 |
-| GPU A10 | 20 核 / 116G | 24 G | 3.3 | 3.3 |
-| GPU V100 | 8 核 / 40G | 32 G | 3.6 | 3.6 |
-| GPU L40 | 48 核 / 192G | 48 G | 8 | 8 |
-| GPU A800 | 124 核 / 1929G | 80 G | 14 | 14 |
+| GPU T4 | 8 核 / 32G | 16 G | 1.2 机时/时 | 1.2 元/时 |
+| GPU A10 | 20 核 / 116G | 24 G | 3.3 | 3.3 元/时 |
+| GPU V100 | 8 核 / 40G | 32 G | 3.6 | 3.6 元/时 |
+| GPU L40 | 48 核 / 192G | 48 G | 8 | 8 元/时 |
+| GPU A800 | 124 核 / 1929G | 80 G | 14 | 14 元/时 |
 
-对照本项目各基座的显存需求（`base_models` 里的实测包络）：
+对照本项目各基座的显存包络（`irodori_tts/desktop/base_models.py` 里的实测值）：
 
-| 基座 | LoRA 训练（固定 + 每条录音） | 纯生成峰值 | 建议规格 |
+| 基座 | LoRA 训练（固定 + 每条录音） | 生成峰值 | 建议 |
 | --- | --- | --- | --- |
-| `v4.1-small` | 4.0 GiB + 1.0 GiB | 3.3 GB | **T4**（16 G 够用，可开 batch 4~8） |
-| `v4-large` | 13.5 GiB + 3.0 GiB | 13.1 GB | **A10**（24 G）起步，L40 更稳 |
+| `v4.1-small` | 4.0 GiB + 1.0 GiB | 3.3 GB | **T4**，可开 batch 4~8 |
+| `v4-large` | 13.5 GiB + 3.0 GiB | 13.1 GB | **A10** 起步，L40 更稳 |
 
-推荐起步：**GPU T4 + `v4.1-small`**，一小时约 1.2 元，跑完一次小样本 LoRA 通常十几分钟。
+**T4 不支持 bf16**（计算能力 7.5）。训练器会自动回退 fp32（`train.py` 有该判断，会打印
+warning），代价是更慢、显存约两倍。**T4 上用 `batch_size=1`**。
 
-有一个坑要先知道：**T4 不支持 bf16**（计算能力 7.5）。训练器会自己回退到 fp32
-（`train.py` 里有这个判断，会打印一行 warning），代价是更慢、显存约为两倍。所以 T4 上请用
-`batch_size=1`。A10/V100/L40/A800 都支持 bf16。
+---
 
-## 二、创建应用
+## 2. 要放入工作空间的文件
 
-1. 登录 <https://cloudstudio.net/>，**创建应用**。
-2. 选 **从 Git 仓库导入**，粘这个项目的仓库地址；或先用模板起一个空环境再把代码放进去。
-3. 创建后选 **GPU T4** 规格（或按上表），进入工作空间。
-4. 工作空间首次启动要装依赖，`torch` 在 GPU 模板里通常已带；没有就跑一次安装（见下）。
-5. 绑定腾讯云账号——首次绑定会送 20 机时，够试很多次。
+### 2.1 最简做法：直接克隆仓库
 
-## 三、装依赖
+仓库已包含全部所需文件，**根目录即应用根**：
 
-在 CloudStudio 的终端里，于项目根目录执行：
-
-```bash
-python -m pip install -e ".[cloud]"
+```
+https://github.com/zejiew/irodori-cloudtranin-v1
 ```
 
-`[cloud]` 只额外装服务端那三个包（fastapi / python-multipart / uvicorn）。torch、上游代码、
-模型推理依赖都来自项目本身。
+CloudStudio 创建应用时选 **「从 Git 仓库导入」**，粘贴上址即可。**不需要手工放任何文件。**
 
-先体检一遍，缺什么会明确列出来：
+### 2.2 如果手工上传，这些是必须的
+
+| 路径 | 必须？ | 作用 |
+| --- | --- | --- |
+| `irodori_tts/` 整个目录 | **必须** | 核心库 + 云端后端 + 桌面模块。**少了跑不起来** |
+| `train.py` | **必须** | 服务端训练时作为子进程调用 |
+| `configs/train_v4_small_lora.yaml` | **必须** | 训练配置模板（`training.py` 会读） |
+| `pyproject.toml` | 必须 | 声明依赖与 `cloud` extra |
+| `scripts/cloudstudio_start.sh` | **必须** | 启动脚本 |
+| `scripts/cloudstudio_check.sh` | 建议 | 环境体检 |
+| `.vscode/preview.yml` | **必须** | CloudStudio 靠它启动服务、暴露端口 |
+| `requirements.txt` | 建议 | 依赖清单备查 |
+| `docs/` | 可选 | 文档 |
+| `examples/` | 可选 | 示例音频（`training_page.py` 会引用 `examples/desktop`） |
+| `infer.py`、`gradio_app*.py`、`prepare_manifest.py`、`quantize_checkpoint.py`、`convert_checkpoint_to_safetensors.py`、`irodori_cli.py`、`desktop_app.py`、`UPSTREAM_SOURCE.json`、`LICENSE`、`README.md` | 可选 | 桌面端/Gradio/命令行入口，服务端不需要 |
+| `uv.lock` | 可选 | 若要 `uv sync` 复现环境才需要 |
+
+`irodori_tts/` 内部结构（服务端会加载的）：
+
+```
+irodori_tts/
+├── cloud/               ← 云端后端本体（server、runners、client、protocol…）
+├── config.py            ← ModelConfig（runners 读 checkpoint 元数据用）
+├── upstream.py          ← 定位 train.py / 配置的路径
+├── task_control.py
+└── desktop/
+    ├── base_models.py   ← 基座注册表与架构匹配（无 Qt）
+    ├── resources.py     ← 编解码器/水印资源规格
+    ├── storage.py       ← read_json/write_json 等
+    ├── messages.py      ← 报错文案
+    └── model_files.py   ← 模型清单
+```
+
+> 这些 `desktop/` 模块**不依赖 PySide6**，可放心在服务器上 import（已实测）。
+
+### 2.3 不要放进去的
+
+| 排除项 | 原因 |
+| --- | --- |
+| `runtime/`（6.5 GB） | CUDA DLL 等二进制，最大单文件 866 MB |
+| `resources/`（163 MB） | 已解包的 ASR 附加组件 |
+| `package-manifest.json`（9 MB） | 打包残留的哈希清单，含上万条本机路径，无代码引用 |
+| `.irodori-cloud-token` | 令牌，**绝不能进仓库** |
+| `cloud-jobs/` | 运行时任务目录 |
+| 任何 `*.safetensors` / `*.pt` / `*.pth` | 模型权重，另按 §4 解决 |
+
+这些都已写进 `.gitignore`。
+
+---
+
+## 3. 创建并进入工作空间
+
+1. 打开 <https://cloudstudio.net/>，登录。
+2. **创建应用** → **从 Git 仓库导入** → 粘贴 §2.1 的地址（支持 GitHub/Gitee/GitLab 等）。
+3. 创建后**选 GPU T4**（或按 §1 上表），等待工作空间启动、进入 IDE。
+4. 绑定腾讯云账号：**首次绑定送 20 机时**，够试很多次。
+
+---
+
+## 4. 解决基座模型（三条路，按环境选）
+
+服务端启动时按以下顺序找 `v4.1-small` 的检查点（`runners.BaseResolver`）：
+
+| 顺序 | 方式 | 说明 |
+| --- | --- | --- |
+| 1 | `--base-map "v4.1-small=/path/to/model"` | 本地目录或 `.safetensors` 文件，**最快最省**，离线可用 |
+| 2 | `--resources /path/to/data/resources` | 复用某个桌面数据目录里已安装的基座 |
+| 3 | Hugging Face | 首次使用时下载到 `~/.cache/irodori-cloud`（约 3 GB） |
+
+**推荐**：把模型放到工作空间里（这样重置不丢），然后启动时指向它：
 
 ```bash
+# 模型放在工作空间下，例如
+mkdir -p ~/models && cd ~/models
+# 用 huggingface-cli 或 python 下载后，启动时：
+#   --base-map "v4.1-small=$HOME/models/Irodori-TTS-v4.1-Small"
+```
+
+> 提示：`scripts/cloudstudio_start.sh` 支持透传参数，`bash scripts/cloudstudio_start.sh --base-map "..."` 即可。
+> 不加 `--base-map` 时走 Hugging Face 自动下载，首次会慢（3 GB）。
+
+---
+
+## 5. 装依赖（关键，别踩坑）
+
+> **不要在工作空间里裸跑 `pip install -e ".[cloud]"`。**
+> `pyproject.toml` 的 `dependencies` 里写的是 `torch>=2.10.0`，PyPI 默认给 **CPU 版**，
+> 会**覆盖 GPU 模板自带的 CUDA 版 torch**。覆盖后 `torch.cuda.is_available()` 变 False，
+> 训练和生成立刻报错。
+
+正确做法：
+
+```bash
+# 1) 先体检，看缺什么
 bash scripts/cloudstudio_check.sh
 ```
 
-它会打印 Python 版本、每个依赖是否存在、显卡型号、显存、计算能力、bf16 是否可用，并在
-bf16 不可用时提前提示「会用 fp32、请用 batch 1」。
+如果只是缺 web 层（fastapi / python-multipart / uvicorn）：
 
-## 四、启动后端
+```bash
+python -m pip install "fastapi>=0.110" "python-multipart>=0.0.9" "uvicorn>=0.29"
+```
+
+> 这一步其实**不用手动做**——`scripts/cloudstudio_start.sh` 启动时会自动检测并补装这三个包。
+
+如果连 `torch` 都没有（极少见，GPU 镜像通常自带）：
+
+```bash
+# 装与驱动匹配的 CUDA 版：https://pytorch.org/get-started/locally/
+python -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128
+
+# 再装项目其余依赖，但不要让它碰 torch
+python -m pip install -e ".[cloud]" --no-deps
+python -m pip install dacvae datasets huggingface-hub peft pyyaml safetensors \
+    soundfile sentencepiece tqdm torchdata transformers
+```
+
+**验证 torch 仍是 CUDA 版**：
+
+```bash
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+# 期望类似：2.10.0+cu128 True
+```
+
+### 补充：其实可以完全不装
+
+已实测：**干净克隆 + `cd` 进仓库 + 直接 `bash scripts/cloudstudio_start.sh` 就能启动**，
+因为 Python 会把当前目录加入 `sys.path`，`import irodori_tts` 直接生效。前提是镜像里已有
+torch / transformers / peft / safetensors / soundfile / huggingface-hub。
+
+---
+
+## 6. 启动后端
+
+两种方式，任选其一：
+
+### 方式 A：点 CloudStudio 的「运行」（推荐）
+
+`.vscode/preview.yml` 已经配好，应用启动时会自动执行：
+
+```yaml
+apps:
+  - port: 7863
+    run: bash scripts/cloudstudio_start.sh
+    root: ./
+    name: Irodori TTS cloud backend
+    mainPort: true
+```
+
+### 方式 B：在终端手动启动
 
 ```bash
 bash scripts/cloudstudio_start.sh
 ```
 
+（要指定基座：`bash scripts/cloudstudio_start.sh --base-map "v4.1-small=$HOME/models/Irodori-TTS-v4.1-Small"`）
+
+### 启动成功的样子
+
+终端会打印：
+
+```
+──────────────────────────────────────────────────────────────
+ Irodori TTS cloud backend
+   workspace : /home/... 
+   jobs      : /home/.../irodori-cloud-jobs
+   port      : 7863
+   token     : xxxxxxxxxxxxxxxxxxxxxxxxx
+   desktop   : https://<space-key>--7863.<region>.cloudstudio.club
+ (paste that address and the token into Settings → Cloud backend)
+──────────────────────────────────────────────────────────────
+```
+
+**把 `token` 和 `desktop` 这两行记下来**，下一步要用。
+
 脚本做的事：
 
-* 把 HF 缓存与模型放到工作空间目录下（`$WORKSPACE/.cache/...`），而不是家目录——工作空间
-  重置不会连带清掉几个 G 的模型；
-* 令牌只生成一次，存在 `$WORKSPACE/.irodori-cloud-token`（权限 600）。**不要每次启动都换
-  令牌**，否则桌面端保存的那份就失效了；
-* 缺 `[cloud]` 那三个包时自动补装；
-* 监听 `0.0.0.0:7863`，并打印出桌面端该填的地址。
+* 把 HF 缓存和模型放在 `$WORKSPACE/.cache/`（而不是家目录），工作空间重置不丢；
+* **令牌只生成一次**，存 `$WORKSPACE/.irodori-cloud-token`（权限 600）。**不要每次换令牌**，
+  否则桌面端保存的那份失效；
+* 缺 web 三个包时自动补装；
+* 监听 `0.0.0.0:7863`，并拼出预览 URL。
 
-它有 `autoOpen`：应用启动时会通过 `.vscode/preview.yml` 自动拉起，你不用记命令。
+---
 
-### 拿到桌面端要填的地址
+## 7. 拿到桌面端要填的地址
 
-CloudStudio 的**预览 URL** 规则是：
+CloudStudio 的预览 URL 规则（官方文档）：
 
 ```
 https://${X_IDE_SPACE_KEY}--${PORT}.${X_IDE_SPACE_REGION}.${X_IDE_SPACE_HOST}
 ```
 
-例如 `https://5adb8439bf8147658b86f063097fa479--7863.ap-shanghai2.cloudstudio.club`。
+即 `https://<32位空间ID>--7863.ap-shanghai2.cloudstudio.club` 这种形式。
 
-启动脚本检测到这三个环境变量时会直接把它打印出来。关键点：
+三个要点：
 
-* **端口必须与服务实际监听的一致**（7863），否则页面打不开；
-* 服务必须监听 `0.0.0.0`，监听 `127.0.0.1` 外部访问不到——脚本已经是 `0.0.0.0`；
-* 这个地址是 **HTTPS**，客户端的 HTTPS 是自动的，不用加参数。
+1. **端口必须与服务实际监听一致**（7863）；
+2. 服务必须监听 `0.0.0.0`（脚本已是），监听 `127.0.0.1` 外部访问不到；
+3. 这个地址是 **HTTPS**，客户端自动处理，不用加参数。
 
-在桌面端：**设置 → 云端后端** → 打开开关 → 填地址与令牌 → **测试连接**。
+> 如果启动日志显示的是 `http://127.0.0.1:7863`，说明 CloudStudio 没注入那三个环境变量。
+> 此时到 IDE 的 **端口/预览** 面板里查 7863 对应的公网地址，手动填。
 
-测试连接会同时校验三件事：能否连通、协议版本是否一致、**令牌是否正确**（`/health` 本身
-不需要令牌，所以客户端会再请求一个需要鉴权的接口来验证凭据）。
+---
 
-## 五、跑一次训练
+## 8. 在桌面端配置并验证
 
-1. 桌面端准备好录音、完成预处理（这一步始终在本机，用的也是本机 CPU/GPU）。
-2. 训练页保持「云端后端」开启，起点选 `Irodori-TTS v4.1 Small`，填步数。
-3. **开始训练**。桌面端上传潜变量（几十 MB），服务端跑 `train.py`。
-4. 训练期间**不要关掉 CloudStudio 的 IDE 标签页**——关掉约 10 分钟后算力释放，任务会被
-   中断（服务端会把它标记为失败并写明原因）。
-5. 进度、损失曲线、剩余时间在桌面端照常显示。想提前结束就点 **保存并停止**，训练器会在
-   安全边界保存检查点，桌面端随即下载。
-6. 跑完后点工作空间的 **停止使用**，避免继续扣机时。
+1. 打开桌面版 → **设置 → 云端后端**。
+2. 打开开关。
+3. 服务器地址：填 §7 的 `https://...` 地址。
+4. 访问令牌：填 §6 启动日志里的 `token`。
+5. 点 **测试连接**。
 
-## 六、为什么这样设计（针对 CloudStudio 的限制）
+**测试连接会校验三件事**：能否连通、协议版本是否一致、**令牌是否正确**。
+（`/health` 本身不需要令牌，所以客户端会额外请求一个需鉴权的接口来验证凭据。）
 
-| CloudStudio 的事实 | 方案里的应对 |
+期望结果：`已连接。设备：Tesla T4，PyTorch 2.10.0。`（或对应型号）
+
+---
+
+## 9. 跑一次训练并收尾
+
+1. 桌面端准备录音、完成**预处理**（这步始终在本机）。
+2. 训练页保持云端开启，基座选 `Irodori-TTS v4.1 Small`，填步数（小样本建议 100~300 步）。
+3. 点 **开始训练**。桌面端上传潜变量（几十 MB），服务端起 `train.py`。
+4. **训练期间不要关 CloudStudio 的 IDE 标签页**。关掉约 10 分钟后算力释放，任务中断
+   （服务端会把它标为 `failed` 并写明「服务器重启时该任务仍在运行」）。
+5. 进度、损失曲线、剩余时间在桌面端照常显示。中途结束点 **保存并停止**，训练器会在安全
+   边界保存检查点，桌面端随即下载。
+6. **跑完点工作空间的「停止使用」**，避免继续扣机时。
+
+---
+
+## 10. 常见问题
+
+| 现象 | 原因与处理 |
 | --- | --- |
-| 关标签页约 10 分钟释放算力 | 任务中断时服务端把任务标为 `failed` 并写明「服务器重启时该任务仍在运行」，桌面端轮询会读到这句话；已发布的检查点不丢 |
-| 工作空间可能被重置 | 模型与令牌放在 `$WORKSPACE` 下；令牌固定，桌面端配置不用改 |
-| 预览 URL 按端口拼接 | 端口固定 7863，写进 `preview.yml` 的 `mainPort` |
-| 只有一台机器、一张卡 | 服务端默认一次跑一个任务（`Service.concurrency=1`），其余排队 |
-| 计费按机时 | 有 `--keep` 自动清理旧任务目录；任务跑完提示停止使用 |
-| bf16 在 T4 上不可用 | 训练器自动回退 fp32；体检脚本提前说明 |
-| 端口对外可访问 | 强制 `--token`；`--host 0.0.0.0` 无令牌时服务端拒绝启动 |
+| 页面打不开 / 连接被拒 | 服务没监听 `0.0.0.0`，或 URL 端口与实际不一致。检查 `preview.yml` 的 `port:` 是否被删 |
+| `torch.cuda.is_available()` 变 False | 装依赖时覆盖了 CUDA 版 torch，见 §5 重装 cu128 |
+| 测试连接报「令牌被拒绝」 | 桌面端填的与 `$WORKSPACE/.irodori-cloud-token` 不一致；抄启动日志那行 |
+| 测试连接报「需要令牌」 | 桌面端令牌留空了 |
+| `no such device` / CUDA 不可用 | 模板自带 CPU 版 torch，见 §5 |
+| 显存不足 OOM | `batch_size` 降 1、勾选 gradient checkpointing；`v4-large` 在 T4 上跑不动，换 A10+ |
+| 训练中途失败，提示服务器重启 | IDE 标签页被关闭超时。重开工作空间→重跑启动脚本→桌面端用 **继续训练**（服务端恢复状态还在的话） |
+| 费用比预期高 | 忘了点「停止使用」。账单有约 2 小时延迟 |
+| `bad interpreter: /bin/bash^M` | 脚本被转成 CRLF。仓库已有 `.gitattributes` 强制 `.sh` 用 LF；手工拷贝时注意 |
 
-## 七、常见问题
+---
 
-**页面打不开 / 连接被拒**
-服务没监听 `0.0.0.0`，或预览 URL 里的端口和实际端口不一致。`preview.yml` 的 `port:` 不
-能删（可以留空让系统分配，但那时 URL 里的端口会变）。
+## 11. 安全提醒
 
-**测试连接报「令牌被拒绝」**
-桌面端填的令牌与 `$WORKSPACE/.irodori-cloud-token` 里的不一致。脚本每次启动会把令牌打印在
-终端，直接抄那行。
+* 预览 URL 在**公网可达**，令牌是唯一的门。别贴到聊天记录，别提交进仓库
+  （`.gitignore` 已含 `.irodori-cloud-token`）。
+* 令牌是整台服务器的唯一凭据，**没有按用户区分的账号**。
+* 需要更强隔离：换成同账号的 GPU 云服务器（CVM），用安全组只放行你的 IP，或 SSH 隧道把
+  端口转到本地。
+* 服务端在没有令牌且监听非回环地址时**会拒绝启动**（防止把显卡敞在公网上）。
 
-**报 `no such device` / CUDA 不可用**
-模板自带的是 CPU 版 torch。装与驱动匹配的 CUDA 版：
-<https://pytorch.org/get-started/locally/>，或换一个 GPU 模板重建工作空间。
+---
 
-**显存不足（OOM）**
-降 `batch_size` 到 1、确保勾选 gradient checkpointing；`v4-large` 在 T4 上跑不动，
-换 A10 以上。
+## 12. 需要常驻服务时（CloudStudio 不合适的情况）
 
-**训练到一半失败，提示服务器重启**
-IDE 标签页被关掉或断线超过释放窗口。重新打开工作空间、重跑启动脚本，然后在桌面端用
-**继续训练**——云端任务的恢复状态在服务端目录里，前提是工作空间的磁盘没被重置。
+如果目标是 7×24 在线推理 API、几十小时不断的长训练、多卡并行或大容量数据盘，
+应改用 **GPU 云服务器（CVM）/ 容器服务**，跑同一个命令：
 
-**费用比预期高**
-检查是否忘了点「停止使用」。另注意账单有约 2 小时延迟，已经停了也可能还收到提醒。
+```bash
+python -m irodori_tts.cloud.server --host 0.0.0.0 --port 7863 --token <secret>
+```
 
-## 八、安全提醒
+此时还需：systemd/supervisor 守护进程、TLS 终止（Nginx/Caddy）、`--root` 指向数据盘。
+**应用侧无需任何改动**，协议一致。
 
-* 预览 URL 在公网上可达，**令牌就是唯一的门**。不要把它贴进聊天记录或提交进仓库
-  （`.gitignore` 应当包含 `.irodori-cloud-token`）。
-* 需要更强隔离时，把 CloudStudio 换成同账号下的 CVM/GPU 云服务器，用安全组只放行你自己的
-  IP，或用 SSH 隧道把端口转到本地。
-* 令牌是整台服务器的唯一凭据，没有按用户区分的账号。
+---
 
-## 九、替代方案（需要常驻服务时）
+## 13. 环境自检命令速查
 
-CloudStudio 适合「我来干活时开一下」。如果你要的是：
+```bash
+bash scripts/cloudstudio_check.sh          # 依赖、GPU、显存、bf16
+python -c "import torch;print(torch.__version__, torch.cuda.is_available())"
+python -m irodori_tts.cloud.selftest       # 协议自检（不需要 GPU/模型）
+python -m irodori_tts.cloud.e2e_check      # 桌面侧端到端自检
+python -m irodori_tts.cloud.check_messages # 界面文案完整性
+```
 
-* 7×24 在线的推理 API，桌面端随时调用；
-* 关掉浏览器也不中断的长训练（几十小时）；
-* 多张卡并行、可挂载大容量数据盘；
+---
 
-那么应该用 **GPU 云服务器（CVM）** 或容器服务，跑同一个
-`python -m irodori_tts.cloud.server`，用安全组/负载均衡暴露端口。此时还需要：
+## 附：文件对照速查
 
-* 用 systemd 或 supervisor 守护进程，让服务随机器启动并自动重启；
-* TLS 终止（Nginx / Caddy）而不是明文 HTTP；
-* 把 `--root` 指向独立的数据盘，而不是系统盘。
-
-应用侧不需要任何改动——协议是一样的。
-
-## 十、文件清单
-
-| 路径 | 作用 |
+| 作用 | 文件 |
 | --- | --- |
-| `scripts/cloudstudio_start.sh` | 启动后端：固定令牌、设好缓存目录、打印桌面端地址 |
-| `scripts/cloudstudio_check.sh` | 环境体检：依赖、GPU、显存、bf16 |
-| `.vscode/preview.yml` | CloudStudio 启动配置（端口 7863、主预览端口） |
-| `docs/cloud.md` / `cloud.zh.md` | 云端后端本身的设计与协议 |
+| 启动后端 | `scripts/cloudstudio_start.sh` |
+| 环境体检 | `scripts/cloudstudio_check.sh` |
+| CloudStudio 启动配置 | `.vscode/preview.yml` |
+| 服务端 | `irodori_tts/cloud/server.py` |
+| 任务执行（训练/推理） | `irodori_tts/cloud/runners.py` |
+| 客户端传输层 | `irodori_tts/cloud/client.py` |
+| 协议定义 | `irodori_tts/cloud/protocol.py` |
+| 桌面端云端逻辑 | `irodori_tts/desktop/cloud_link.py` |
+| 协议文档 | `docs/cloud.md`（英文）/ `docs/cloud.zh.md`（中文） |

@@ -64,9 +64,18 @@ if [[ $FAILED -eq 0 ]]; then
   echo "Everything needed is present. Start the backend with:"
   echo "  bash scripts/cloudstudio_start.sh"
 else
-  echo "Install the missing pieces first:"
-  echo "  python -m pip install -e \".[cloud]\""
-  echo "On a GPU template, torch usually comes with the image; if it is missing, install a"
-  echo "CUDA build that matches the driver: https://pytorch.org/get-started/locally/"
+  echo "Install only what is missing — do not run 'pip install -e \".[cloud]\"' on a GPU"
+  echo "template: the project's dependencies pin torch>=2.10, so pip would fetch the CPU"
+  echo "build from PyPI and replace the CUDA build the image ships with."
+  echo
+  echo "  # the web layer only (the start script also does this by itself):"
+  echo "  python -m pip install \"fastapi>=0.110\" \"python-multipart>=0.0.9\" \"uvicorn>=0.29\""
+  echo
+  echo "  # if torch itself is missing, install a CUDA build matching the driver,"
+  echo "  # then the rest without touching torch:"
+  echo "  #   https://pytorch.org/get-started/locally/"
+  echo "  #   python -m pip install -e \".[cloud]\" --no-deps"
+  echo "  #   python -m pip install dacvae datasets huggingface-hub peft pyyaml \\"
+  echo "  #       safetensors soundfile sentencepiece tqdm torchdata transformers"
 fi
 exit $FAILED
