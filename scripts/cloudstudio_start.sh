@@ -51,6 +51,24 @@ then
     "python-multipart>=0.0.9" "uvicorn>=0.29"
 fi
 
+# The trainer's own two: train.py imports torchdata at module level, and apply_lora() imports
+# peft, so a missing one ends a run within seconds while this backend looks healthy. Checked
+# apart from the web layer above because generation needs neither, so a failed install must
+# warn instead of stopping the server. find_spec is used rather than an import, because
+# importing peft pulls in torch and would add seconds to every start.
+if ! "$PYTHON" - <<'PY' >/dev/null 2>&1
+import importlib.util as u
+
+raise SystemExit(0 if u.find_spec("peft") and u.find_spec("torchdata") else 1)
+PY
+then
+  echo "installing the trainer's packages (peft, torchdata)…"
+  if ! "$PYTHON" -m pip install --quiet --upgrade "peft>=0.18.0" "torchdata>=0.11.0"; then
+    echo "warning: peft/torchdata could not be installed. The backend keeps running and"
+    echo "         generation still works, but training will fail until they are present."
+  fi
+fi
+
 echo "──────────────────────────────────────────────────────────────"
 echo " Irodori TTS cloud backend"
 echo "   workspace : $WORKSPACE"

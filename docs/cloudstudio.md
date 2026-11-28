@@ -238,24 +238,43 @@ bash scripts/cloudstudio_start.sh \
 bash scripts/cloudstudio_check.sh
 ```
 
-### 缺 `peft`（训练必需，最常见）
+### 缺 `peft` / `torchdata`（训练必需，最常见）
 
-`peft` 是 LoRA 训练的唯一硬依赖，但**只在真正训练时才 import**（`irodori_tts/lora.py` 里的
-`_require_peft()`），所以缺了它**服务端仍能正常启动、能生成、能接任务**，只有训练会在启动
-`train.py` 时失败。
+这两个是 LoRA 训练的**硬依赖**，缺任何一个，`train.py` 起来几秒就退出，而服务端本身
+一切正常（能启动、能生成、能接任务）——所以从后端日志上看不出问题。
+
+两者的失败时机不同：
+
+| 包 | 什么时候 import | 缺了的表现 |
+| --- | --- | --- |
+| `torchdata` | `train.py` **模块级**（第 24 行） | 启动即死，`ModuleNotFoundError` |
+| `peft` | `apply_lora()` 内部（`irodori_tts/lora.py` 的 `_require_peft()`） | 走到约第 4209 行才死 |
+
+> 因为 `torchdata` 先失败，**装完 `torchdata` 才会看到 `peft` 的报错**——别以为修好了，
+> 两个都要确认。
 
 ```bash
-python -m pip install "peft>=0.18.0"
+python -m pip install "peft>=0.18.0" "torchdata>=0.11.0"
+```
+
+验证（用 `-m pip` 是为了保证装进跑服务的那个解释器）：
+
+```bash
+python3 -c "import importlib.util as u; print({n: bool(u.find_spec(n)) for n in ('peft','torchdata')})"
 ```
 
 顺带把训练链其余可能缺的也装上：
 
 ```bash
-python -m pip install peft dacvae datasets pyyaml torchdata wandb
+python -m pip install dacvae datasets pyyaml wandb
 ```
 
 > 不会碰 torch。若 pip 提示要升级 transformers 等，**先不要升**——transformers 被项目约束在
 > `<6`，升级可能破坏兼容。
+
+> 这两项现在由 `scripts/cloudstudio_start.sh` 启动时自动检查并补齐；装失败只告警、不阻塞
+> 启动（生成不需要它们）。上面的手动命令用于工作空间里没有自动执行启动脚本、或想立刻
+> 装好而不重启后端的情况。
 
 ### 只缺 web 层时
 
@@ -293,7 +312,8 @@ python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 
 已实测：**干净克隆 + `cd` 进仓库 + 直接 `bash scripts/cloudstudio_start.sh` 就能启动**，
 因为 Python 会把当前目录加入 `sys.path`，`import irodori_tts` 直接生效。前提是镜像里已有
-torch / transformers / safetensors / soundfile / huggingface-hub。但**训练仍需 `peft`**。
+torch / transformers / safetensors / soundfile / huggingface-hub。但**训练仍需 `peft` 和
+`torchdata`**——启动脚本会自己补这两项，所以通常不用管。
 
 ---
 
@@ -409,6 +429,8 @@ https://${X_IDE_SPACE_KEY}--${PORT}.${X_IDE_SPACE_REGION}.${X_IDE_SPACE_HOST}
 | 测试连接报「需要令牌」 | 桌面端令牌留空了 |
 | `no such device` / CUDA 不可用 | 模板自带 CPU 版 torch，见 §5 |
 | 显存不足 OOM | `batch_size` 降 1、勾选 gradient checkpointing；`v4-large` 在 T4 上跑不动，换 A10+ |
+| 训练一启动就失败，报 `ModuleNotFoundError` | 缺 `peft` 或 `torchdata`。`torchdata` 先于 `peft` 报错，装上它之后才会看到下一个。见 §5 |
+| 训练失败只显示 `the trainer ended with code 1` | 服务器跑的是旧版 `runners.py`（新版会把最后的异常行带进这条消息）。`git pull` 后**重启后端**再试 |
 | 训练中途失败，提示服务器重启 | IDE 标签页被关闭超时。重开工作空间→重跑启动脚本→桌面端用 **继续训练**（服务端恢复状态还在的话） |
 | 费用比预期高 | 忘了点「停止使用」。账单有约 2 小时延迟 |
 | `bad interpreter: /bin/bash^M` | 脚本被转成 CRLF。仓库已有 `.gitattributes` 强制 `.sh` 用 LF；手工拷贝时注意 |
