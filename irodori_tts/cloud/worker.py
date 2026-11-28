@@ -18,7 +18,7 @@ from pathlib import Path
 from irodori_tts.desktop.messages import BusinessError, error_message, fmt, t
 from irodori_tts.task_control import TaskCancelled, TaskChannel, check_cancel
 
-from .client import CloudClient, ensure_within
+from .client import CloudClient, ensure_within, load_state
 from .protocol import CloudError, read_json, write_json
 
 # The artifact names the server writes and this worker downloads.

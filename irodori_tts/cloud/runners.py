@@ -282,6 +282,9 @@ def run_training(
     started = time.monotonic()
     step_seen = 0
     noisy = 0
+    # The last exception line names what actually broke (a missing package, a bad config);
+    # without it the desktop can only say "code 1" and the log lives on the server.
+    reason = ""
     with (folder / "trainer.log").open("w", encoding="utf-8", errors="replace") as log:
         process = subprocess.Popen(
             command,
@@ -298,6 +301,13 @@ def run_training(
         for line in process.stdout:
             log.write(line)
             log.flush()
+            stripped = line.strip()
+            if stripped and (
+                "Error" in stripped
+                or stripped.startswith(("Traceback (most recent call last)", "ValueError", "RuntimeError"))
+            ):
+                # Only the final line of a traceback survives, so it stays readable.
+                reason = stripped[:300]
             match = _STEP_LINE.search(line)
             if match:
                 step = int(match[1])
@@ -312,10 +322,11 @@ def run_training(
             elif ("Traceback" in line or "error" in line.lower()) and noisy < 20:
                 # Keep the log as the record, and surface the first errors in the job.
                 noisy += 1
-                emit("stage", message=line.strip()[:300])
+                emit("stage", message=stripped[:300])
         code = process.wait()
     if code != 0:
-        raise RunError(f"the trainer ended with code {code}; see the job log")
+        detail = f": {reason}" if reason else "; see the job log"
+        raise RunError(f"the trainer ended with code {code}{detail}")
     checkpoint, step = latest_checkpoint(output)
     if checkpoint is None:
         raise RunError("training produced no complete checkpoint")
