@@ -430,6 +430,7 @@ https://${X_IDE_SPACE_KEY}--${PORT}.${X_IDE_SPACE_REGION}.${X_IDE_SPACE_HOST}
 | `no such device` / CUDA 不可用 | 模板自带 CPU 版 torch，见 §5 |
 | 显存不足 OOM | `batch_size` 降 1、勾选 gradient checkpointing；`v4-large` 在 T4 上跑不动，换 A10+ |
 | 训练一启动就失败，报 `ModuleNotFoundError` | 缺 `peft` 或 `torchdata`。`torchdata` 先于 `peft` 报错，装上它之后才会看到下一个。见 §5 |
+| 训练失败报 `FileNotFoundError: ... input/latents\\xxx.pt` | 桌面端在 Windows 上预处理的清单里写的是反斜杠路径，云端 Linux 把它当成一个文件名。用修复后的版本重新「新训练」；旧的运行不能直接重试 |
 | 训练失败只显示 `the trainer ended with code 1` | 服务器跑的是旧版 `runners.py`（新版会把最后的异常行带进这条消息）。`git pull` 后**重启后端**再试 |
 | 训练中途失败，提示服务器重启 | IDE 标签页被关闭超时。重开工作空间→重跑启动脚本→桌面端用 **继续训练**（服务端恢复状态还在的话） |
 | 费用比预期高 | 忘了点「停止使用」。账单有约 2 小时延迟 |

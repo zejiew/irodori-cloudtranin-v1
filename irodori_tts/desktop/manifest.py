@@ -47,7 +47,8 @@ def prepare_local_manifest(
                 "text": normalize_text(item["text"]),
                 "caption": item.get("caption", ""),
                 "speaker_id": item["speaker_id"],
-                "latent_path": os.path.relpath(filename, output_manifest.parent),
+                "latent_path": Path(os.path.relpath(filename, output_manifest.parent))
+                .as_posix(),
                 "num_frames": int(latent.shape[0]),
             }
             rows.append(row)

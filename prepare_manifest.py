@@ -662,6 +662,9 @@ def _run_worker(
         latent_path = (latent_dir / latent_name).resolve()
         torch.save(latent, latent_path)
         latent_rel = os.path.relpath(latent_path, start=manifest_base)
+        # POSIX separators in the manifest: a manifest written on Windows is read by a Linux
+        # trainer on the cloud backend, where "latents\\x.pt" is a file name, not a folder.
+        latent_rel = latent_rel.replace(os.sep, "/")
         payload = {
             "text": text,
             "latent_path": latent_rel,

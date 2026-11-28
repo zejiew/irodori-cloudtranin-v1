@@ -96,13 +96,20 @@ def upload_progress(channel: TaskChannel, verb: str):
 
 
 def dataset_files(payload: dict) -> list[tuple[str, Path, str]]:
-    """The preprocessed data a run trains on: the manifest and the encoded latents."""
+    """The preprocessed data a run trains on: the manifest and the encoded latents.
+
+    The manifest is staged for upload rather than sent as it lies on disk, because its
+    latent_path values are relative paths written by the desktop's own file system. A
+    Windows project writes ``latents\\x.pt``; the server opens the same string as a POSIX
+    path and finds no such file. Re-pointing every row at the artifact name it was uploaded
+    as keeps the two sides agreeing, and makes the trainer read the names the server has."""
     root = Path(payload["project"])
     directory = root / "initialized"
     manifest = directory / "manifest.jsonl"
     if not manifest.is_file():
         raise BusinessError(t("training.recordings_need_initialization_go_to_data_initialization"))
-    files: list[tuple[str, Path, str]] = [("manifest", manifest, "manifest.jsonl")]
+    files: list[tuple[str, Path, str]] = []
+    rows = []
     for row in read_rows(manifest):
         relative = row.get("latent_path")
         if not isinstance(relative, str) or not relative:
@@ -113,8 +120,16 @@ def dataset_files(payload: dict) -> list[tuple[str, Path, str]]:
                 t("training.initialization_output_is_damaged_initialize_again",
                   p1=fmt(relative, "", -1))
             )
-        files.append(("latent", path, f"latents/{web_safe(relative)}"))
-    return files
+        name = f"latents/{web_safe(relative)}"
+        rows.append({**row, "latent_path": name})
+        files.append(("latent", path, name))
+    marker = Path(payload.get("job_state") or root / "temp" / "cloud-manifest.json")
+    staged = marker.parent / "staging" / f"{marker.stem}.jsonl"
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    staged.write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8"
+    )
+    return [("manifest", staged, "manifest.jsonl"), *files]
 
 
 def read_rows(manifest: Path) -> list[dict]:
@@ -205,9 +220,13 @@ def create_remote(client: CloudClient, payload: dict, channel: TaskChannel) -> d
     kind = payload["kind"]
     request = job_request(payload)
     files = []
+    staged_manifest = None
     verb = t("cloud.uploading_data")
     if kind == "train":
         files = dataset_files(payload)
+        staged_manifest = next(
+            (path for role, path, _name in files if role == "manifest"), None
+        )
         verb = t(
             "cloud.uploading_data_size",
             size=fmt(sum(path.stat().st_size for _r, path, _n in files) / 1000**2, ".1f", -1),
@@ -225,13 +244,19 @@ def create_remote(client: CloudClient, payload: dict, channel: TaskChannel) -> d
         "stage",
         message=t("cloud.creating_job", count=fmt(len(files), "", -1)),
     )
-    job = client.create_job(
-        kind,
-        request,
-        files=files,
-        upload_progress=upload_progress(channel, verb),
-        cancel=channel.stopped,
-    )
+    try:
+        job = client.create_job(
+            kind,
+            request,
+            files=files,
+            upload_progress=upload_progress(channel, verb),
+            cancel=channel.stopped,
+        )
+    finally:
+        # The staged manifest exists only for this upload: it is not a project file and a
+        # failed or retried attempt must not leave one behind for every try.
+        if staged_manifest is not None:
+            staged_manifest.unlink(missing_ok=True)
     job_id = job.get("id")
     if not job_id:
         raise BusinessError(t("cloud.server_did_not_name_the_job"))
