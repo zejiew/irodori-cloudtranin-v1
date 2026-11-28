@@ -138,6 +138,16 @@ class CloudClient:
             return data if isinstance(data, dict) else {}
         detail = data.get("error") if isinstance(data, dict) else None
         message = _clean_message(detail) if detail else f"the cloud server answered {status}"
+        if status in (401, 403) and not isinstance(detail, str):
+            # The backend answers its own auth failures as JSON. A 401/403 without that
+            # shape comes from the workspace's gateway while the space is stopped or the
+            # preview is closed, which the user fixes by reopening it -- so it must not be
+            # reported as a refused token, and must not end a task that is still running.
+            raise CloudError(
+                "the cloud workspace is not accepting requests (is it still running?)",
+                status=status,
+                retryable=True,
+            )
         if status == 401:
             message = "the cloud server rejected the token"
         elif status == 403:

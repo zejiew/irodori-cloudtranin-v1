@@ -278,7 +278,7 @@ def run_training(
         command += ["--init-checkpoint", str(base_checkpoint)]
     total = int((config.get("train") or {}).get("max_steps") or 0)
     emit("running", step=0, total=total, message="starting training on the cloud GPU")
-    env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
     started = time.monotonic()
     step_seen = 0
     noisy = 0
