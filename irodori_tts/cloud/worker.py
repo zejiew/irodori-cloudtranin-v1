@@ -369,10 +369,20 @@ def download_artifacts(client: CloudClient, payload: dict, state: dict, channel:
                 cancel=channel.stopped,
             )
             unpack(archive, stage / "checkpoint")
-            marker = read_json(stage / "checkpoint" / "complete.json", {})
+            checkpoint = stage / "checkpoint"
+            marker = read_json(checkpoint / "complete.json", {})
             marker = marker if isinstance(marker, dict) else {}
             marker.setdefault("step", int(state.get("step") or 0))
-            write_json(stage / "checkpoint" / "complete.json", marker)
+            # The archive may ship a marker without a file list. Write the real sizes after
+            # unpacking, or the desktop's completeness check has nothing to verify against.
+            files = marker.get("files")
+            if not isinstance(files, dict) or not files:
+                marker["files"] = {
+                    str(path.relative_to(checkpoint)).replace("\\", "/"): path.stat().st_size
+                    for path in checkpoint.rglob("*")
+                    if path.is_file() and path.name != "complete.json"
+                }
+            write_json(checkpoint / "complete.json", marker)
         state["artifacts"] = {**artifacts, "adapter": str(target.relative_to(Path(payload["project"])))}
         return state
     output = Path(payload["output"])

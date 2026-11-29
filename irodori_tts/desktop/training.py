@@ -377,12 +377,17 @@ def complete_checkpoint(path: Path, *, require_trainer=False) -> bool:
     if path.name.endswith(".partial"):
         return False
     marker = read_json(path / "complete.json")
-    if not marker:
+    if not isinstance(marker, dict) or not marker:
         return False
+    # A marker written by the cloud download path may carry only the step. The weights are
+    # still checked below; an absent file list must not take the whole start-up down.
+    files = marker.get("files")
+    files = files if isinstance(files, dict) else {}
     return (
         all(
-            (path / filename).is_file() and (path / filename).stat().st_size == size
-            for filename, size in marker["files"].items()
+            (path / filename).is_file()
+            and (not isinstance(size, int) or (path / filename).stat().st_size == size)
+            for filename, size in files.items()
             if require_trainer or filename != "trainer_state.pt"
         )
         and (path / "adapter_config.json").is_file()
@@ -401,11 +406,21 @@ def snapshot_preview_checkpoint(root: Path, checkpoint: Path, destination: Path)
     if not complete_checkpoint(checkpoint):
         raise BusinessError(t("training_page.select_a_complete_checkpoint"))
     marker = read_json(checkpoint / "complete.json")
+    # The cloud download path can publish a marker with only the step; fall back to the
+    # adapter files actually on disk.
+    listed = marker.get("files")
+    listed = listed if isinstance(listed, dict) else {}
+    if not listed:
+        listed = {
+            str(p.relative_to(checkpoint)): p.stat().st_size
+            for p in checkpoint.rglob("*")
+            if p.is_file() and p.name != "complete.json"
+        }
     stage = within(root, destination.with_name(".adapter.partial"))
     stage.mkdir(parents=True)
     try:
         files = {}
-        for name, size in marker["files"].items():
+        for name, size in listed.items():
             if name == "trainer_state.pt":
                 continue
             source = within(checkpoint, name)
